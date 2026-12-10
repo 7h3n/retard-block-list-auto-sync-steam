@@ -1,0 +1,227 @@
+// ==UserScript==
+// @name         Steam Block List Sync (2 acc)
+// @namespace    the-end.steam-block-sync
+// @version      1.0.0
+// @description  Đồng bộ danh sách block giữa nhiều acc Steam: ghi block list của acc hiện tại vào kho chung, rồi block những người acc này còn thiếu.
+// @match        https://steamcommunity.com/id/*/friends/blocked*
+// @match        https://steamcommunity.com/profiles/*/friends/blocked*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        unsafeWindow
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const STORE_KEY = 'blockSyncStore_v1';
+  const BATCH_SIZE = 30;      // số người block/unblock mỗi request
+  const BATCH_DELAY_MS = 2500; // nghỉ giữa các request để tránh bị Steam rate-limit
+
+  // ---------- Kho chung (lưu trong Tampermonkey, dùng chung cho mọi acc trên cùng trình duyệt) ----------
+  // users:    { steamid: { name, addedAt, addedBy } }   -> danh sách block chung
+  // accounts: { mySteamId: { name, lastSeen: [steamid...] } } -> lần sync trước acc này đang block ai
+  function loadStore() {
+    const s = GM_getValue(STORE_KEY, null);
+    if (s && s.users && s.accounts) return s;
+    return { users: {}, accounts: {} };
+  }
+  function saveStore(s) { GM_setValue(STORE_KEY, s); }
+
+  // ---------- Lấy thông tin acc đang đăng nhập ----------
+  function getMe() {
+    const w = unsafeWindow;
+    let steamId = w.g_steamID;
+    let sessionId = w.g_sessionID;
+    const html = document.documentElement.innerHTML;
+    if (!steamId) { const m = html.match(/g_steamID\s*=\s*"(\d{17})"/); if (m) steamId = m[1]; }
+    if (!sessionId) { const m = html.match(/g_sessionID\s*=\s*"([0-9a-f]+)"/i); if (m) sessionId = m[1]; }
+    if (!sessionId) { const m = document.cookie.match(/(?:^|;\s*)sessionid=([^;]+)/); if (m) sessionId = m[1]; }
+    const nameEl = document.querySelector('#account_pulldown, .persona_name_text_content');
+    return { steamId, sessionId, name: nameEl ? nameEl.textContent.trim() : '' };
+  }
+
+  // ---------- Đọc block list hiện tại từ trang ----------
+  function readBlockedFromDoc(doc, mySteamId) {
+    let rows = doc.querySelectorAll('.friend_block_v2[data-steamid]');
+    if (!rows.length) {
+      const scope = doc.querySelector('#search_results, .profile_friends, #friends_list') || doc.body;
+      rows = scope.querySelectorAll('[data-steamid]');
+    }
+    const result = new Map();
+    rows.forEach(el => {
+      const id = el.getAttribute('data-steamid');
+      if (!/^\d{17}$/.test(id) || id === mySteamId) return;
+      if (el.closest('#global_header')) return;
+      const nameEl = el.querySelector('.friend_block_content');
+      const name = nameEl ? nameEl.childNodes[0].textContent.trim() : '';
+      if (!result.has(id)) result.set(id, name);
+    });
+    return result; // Map<steamid, name>
+  }
+
+  async function fetchBlocked(me) {
+    const res = await fetch(`https://steamcommunity.com/profiles/${me.steamId}/friends/blocked/`, { credentials: 'include' });
+    if (!res.ok) throw new Error('Không tải được trang blocked: HTTP ' + res.status);
+    const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
+    return readBlockedFromDoc(doc, me.steamId);
+  }
+
+  // ---------- Gửi request block / unblock (cùng endpoint trang Friends của Steam dùng) ----------
+  async function friendsAction(me, action, ids, log) {
+    const done = [];
+    for (let i = 0; i < ids.length; i += BATCH_SIZE) {
+      const chunk = ids.slice(i, i + BATCH_SIZE);
+      const body = new URLSearchParams();
+      body.append('sessionid', me.sessionId);
+      body.append('steamid', me.steamId);
+      body.append('ajax', '1');
+      body.append('action', action);
+      chunk.forEach(id => body.append('steamids[]', id));
+      try {
+        const res = await fetch(`https://steamcommunity.com/profiles/${me.steamId}/friends/action`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: body.toString(),
+        });
+        let ok = res.ok;
+        try { const j = await res.clone().json(); if (j && j.success !== undefined) ok = ok && (j.success === 1 || j.success === true); } catch (_) {}
+        if (ok) { done.push(...chunk); log(`✔ ${action} ${chunk.length} người (${done.length}/${ids.length})`); }
+        else log(`✘ ${action} lỗi HTTP ${res.status} cho ${chunk.length} người`);
+      } catch (e) {
+        log(`✘ ${action} lỗi mạng: ${e.message}`);
+      }
+      if (i + BATCH_SIZE < ids.length) await new Promise(r => setTimeout(r, BATCH_DELAY_MS));
+    }
+    return done;
+  }
+
+  // ---------- Logic sync ----------
+  async function sync(log) {
+    const me = getMe();
+    if (!me.steamId || !me.sessionId) { log('Không lấy được SteamID/sessionid — bạn đã đăng nhập chưa?'); return; }
+    log(`Acc hiện tại: ${me.name || ''} (${me.steamId})`);
+
+    const store = loadStore();
+    const acc = store.accounts[me.steamId] || { name: me.name, lastSeen: null };
+    const prev = new Set(acc.lastSeen || []);
+    const hadPrev = Array.isArray(acc.lastSeen);
+
+    const current = await fetchBlocked(me);
+    log(`Acc này đang block ${current.size} người.`);
+
+    const myAccounts = new Set(Object.keys(store.accounts).concat(me.steamId));
+
+    const newLocal = [];      // acc này mới block thêm -> ghi vào kho chung
+    const toUnblock = [];     // acc khác đã unblock (bị xoá khỏi kho) -> unblock luôn ở acc này
+    const removedHere = [];   // acc này đã tự unblock kể từ lần sync trước -> xoá khỏi kho chung
+
+    for (const [id, name] of current) {
+      if (store.users[id]) { if (name && !store.users[id].name) store.users[id].name = name; continue; }
+      if (hadPrev && prev.has(id)) toUnblock.push(id);
+      else newLocal.push([id, name]);
+    }
+    if (hadPrev) for (const id of prev) if (!current.has(id) && store.users[id]) removedHere.push(id);
+
+    // Không bao giờ block acc của chính mình
+    const toBlock = Object.keys(store.users).filter(id => !current.has(id) && !removedHere.includes(id) && !myAccounts.has(id));
+
+    const nameOf = id => (store.users[id] && store.users[id].name) || current.get(id) || id;
+    const preview = [
+      `Ghi thêm vào danh sách chung: ${newLocal.length}`,
+      `Xoá khỏi danh sách chung (acc này đã unblock): ${removedHere.length}` + (removedHere.length ? '\n  - ' + removedHere.map(nameOf).join('\n  - ') : ''),
+      `Sẽ BLOCK trên acc này: ${toBlock.length}` + (toBlock.length ? '\n  - ' + toBlock.slice(0, 40).map(nameOf).join('\n  - ') + (toBlock.length > 40 ? '\n  ...' : '') : ''),
+      `Sẽ UNBLOCK trên acc này (acc kia đã unblock): ${toUnblock.length}` + (toUnblock.length ? '\n  - ' + toUnblock.map(nameOf).join('\n  - ') : ''),
+    ].join('\n');
+    log(preview);
+    if (!confirm('Steam Block Sync\n\n' + preview + '\n\nTiếp tục?')) { log('Đã huỷ, không thay đổi gì.'); return; }
+
+    // 1) Cập nhật kho chung
+    const now = new Date().toISOString();
+    for (const [id, name] of newLocal) store.users[id] = { name, addedAt: now, addedBy: me.steamId };
+    for (const id of removedHere) delete store.users[id];
+
+    // 2) Block / unblock trên acc hiện tại
+    const blocked = toBlock.length ? await friendsAction(me, 'block', toBlock, log) : [];
+    const unblocked = toUnblock.length ? await friendsAction(me, 'unblock', toUnblock, log) : [];
+
+    // 3) Ghi lại acc này đang block ai (để lần sau phát hiện block/unblock mới)
+    const seen = new Set(current.keys());
+    blocked.forEach(id => seen.add(id));
+    unblocked.forEach(id => seen.delete(id));
+    store.accounts[me.steamId] = { name: me.name, lastSeen: [...seen] };
+    saveStore(store);
+
+    log(`Xong. Danh sách chung có ${Object.keys(store.users).length} người. Block ${blocked.length}/${toBlock.length}, unblock ${unblocked.length}/${toUnblock.length}.`);
+    log('→ Giờ đăng nhập acc còn lại, mở trang Blocked và bấm Sync.');
+  }
+
+  // ---------- Export / Import (khi 2 acc dùng 2 trình duyệt/máy khác nhau) ----------
+  function exportStore(log) {
+    const blob = new Blob([JSON.stringify(loadStore(), null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'steam-block-sync.json';
+    a.click();
+    log('Đã xuất file steam-block-sync.json');
+  }
+  function importStore(log) {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.json,application/json';
+    input.onchange = async () => {
+      try {
+        const data = JSON.parse(await input.files[0].text());
+        const store = loadStore();
+        let added = 0;
+        for (const [id, v] of Object.entries(data.users || {})) if (!store.users[id]) { store.users[id] = v; added++; }
+        for (const [id, v] of Object.entries(data.accounts || {})) if (!store.accounts[id]) store.accounts[id] = { name: v.name, lastSeen: null };
+        saveStore(store);
+        log(`Đã nhập: thêm ${added} người vào danh sách chung. Bấm Sync để block.`);
+      } catch (e) { log('File không hợp lệ: ' + e.message); }
+    };
+    input.click();
+  }
+
+  // ---------- Giao diện ----------
+  const panel = document.createElement('div');
+  panel.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:99999;width:380px;background:#1b2838;color:#c7d5e0;border:1px solid #66c0f4;border-radius:6px;font:12px/1.4 Arial,sans-serif;box-shadow:0 4px 16px #0008';
+  panel.innerHTML = `
+    <div style="padding:8px 10px;background:#171a21;font-weight:bold;color:#66c0f4">Steam Block Sync</div>
+    <div style="padding:8px 10px;display:flex;gap:6px;flex-wrap:wrap">
+      <button data-a="sync">Sync</button>
+      <button data-a="export">Export</button>
+      <button data-a="import">Import</button>
+      <button data-a="list">Xem danh sách chung</button>
+    </div>
+    <pre style="margin:0;padding:8px 10px;max-height:260px;overflow:auto;white-space:pre-wrap;border-top:1px solid #2a475e"></pre>`;
+  panel.querySelectorAll('button').forEach(b => b.style.cssText = 'background:#2a475e;color:#fff;border:0;padding:5px 10px;border-radius:3px;cursor:pointer');
+  document.body.appendChild(panel);
+  const out = panel.querySelector('pre');
+  const log = msg => { out.textContent += msg + '\n'; out.scrollTop = out.scrollHeight; };
+
+  let busy = false;
+  panel.addEventListener('click', async e => {
+    const a = e.target.getAttribute && e.target.getAttribute('data-a');
+    if (!a || busy) return;
+    busy = true;
+    try {
+      if (a === 'sync') await sync(log);
+      else if (a === 'export') exportStore(log);
+      else if (a === 'import') importStore(log);
+      else if (a === 'list') {
+        const s = loadStore();
+        const ids = Object.keys(s.users);
+        log(`Danh sách chung (${ids.length}):\n` + ids.map(id => `  ${s.users[id].name || '?'}  ${id}`).join('\n'));
+        log(`Các acc đã sync: ${Object.entries(s.accounts).map(([id, v]) => (v.name || '?') + ' ' + id).join(', ')}`);
+      }
+    } catch (err) { log('Lỗi: ' + err.message); }
+    busy = false;
+  });
+
+  log('Sẵn sàng. Bấm Sync trên acc này, rồi đổi sang acc kia và Sync lần nữa.');
+})();
