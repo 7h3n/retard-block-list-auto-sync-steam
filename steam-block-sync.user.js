@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Steam Block List Sync
 // @namespace    the-end.steam-block-sync
-// @version      1.0.3
+// @version      1.1.0
 // @description  Sync block lists across multiple Steam accounts: saves the current account's block list to a shared list, then blocks anyone this account is missing.
-// @match        https://steamcommunity.com/id/*/friends/blocked*
-// @match        https://steamcommunity.com/profiles/*/friends/blocked*
+// @match        https://steamcommunity.com/id/*/friends*
+// @match        https://steamcommunity.com/profiles/*/friends*
 // @downloadURL  https://raw.githubusercontent.com/7h3n/retard-block-list-auto-sync-steam/main/steam-block-sync.user.js
 // @updateURL    https://raw.githubusercontent.com/7h3n/retard-block-list-auto-sync-steam/main/steam-block-sync.user.js
 // @grant        GM_getValue
@@ -68,11 +68,20 @@
     const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
     const fetched = readBlockedFromDoc(doc, me.steamId);
     if (fetched.size) return fetched;
-    // Fallback: read the Blocked page that is currently open
-    return readBlockedFromDoc(document, me.steamId);
+    // Fallback: read the Blocked page if that is the page currently open
+    if (/\/friends\/blocked/.test(location.pathname)) return readBlockedFromDoc(document, me.steamId);
+    return fetched;
   }
 
-  // ---------- Send block / unblock requests (same endpoint Steam's Friends page uses) ----------
+  // ---------- Read the friend list (same row markup as the Blocked page) ----------
+  async function fetchFriends(me) {
+    const res = await fetch(`https://steamcommunity.com/profiles/${me.steamId}/friends/`, { credentials: 'include' });
+    if (!res.ok) throw new Error('Could not load the Friends page: HTTP ' + res.status);
+    const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
+    return readBlockedFromDoc(doc, me.steamId); // Map<steamid, name>
+  }
+
+  // ---------- Send block / unblock / remove requests (same endpoint Steam's Friends page uses) ----------
   async function friendsAction(me, action, ids, log) {
     const done = [];
     for (let i = 0; i < ids.length; i += BATCH_SIZE) {
@@ -119,6 +128,10 @@
     const current = await fetchBlocked(me);
     log(`This account currently blocks ${current.size} users.`);
 
+    let friends = new Map();
+    try { friends = await fetchFriends(me); log(`This account has ${friends.size} friends.`); }
+    catch (e) { log('Could not read friend list, skipping unfriend step: ' + e.message); }
+
     const myAccounts = new Set(Object.keys(store.accounts).concat(me.steamId));
 
     const newLocal = [];      // newly blocked on this account -> add to shared list
@@ -135,7 +148,10 @@
     // Never block your own accounts
     const toBlock = Object.keys(store.users).filter(id => !current.has(id) && !removedHere.includes(id) && !myAccounts.has(id));
 
-    const nameOf = id => (store.users[id] && store.users[id].name) || current.get(id) || '(unknown name)';
+    const willBeBlocked = id => (current.has(id) && !toUnblock.includes(id)) || toBlock.includes(id);
+    const toUnfriend = [...friends.keys()].filter(id => willBeBlocked(id) && !myAccounts.has(id));
+
+    const nameOf = id => (store.users[id] && store.users[id].name) || current.get(id) || friends.get(id) || '(unknown name)';
     const line = id => `  - ${nameOf(id)}  https://steamcommunity.com/profiles/${id}`;
     // Full lists go to the panel log; the confirm dialog shows at most MAX per section
     const MAX = 15;
@@ -148,6 +164,7 @@
       ['Remove from shared list (unblocked on this account)', removedHere],
       ['Will BLOCK on this account', toBlock],
       ['Will UNBLOCK on this account (unblocked on another account)', toUnblock],
+      ['Will UNFRIEND on this account (blocked but still a friend)', toUnfriend],
     ];
     log(sections.map(([t, ids]) => section(t, ids, Infinity)).join('\n'));
     const preview = sections.map(([t, ids]) => section(t, ids, MAX)).join('\n');
@@ -161,6 +178,8 @@
     // 2) Block / unblock on the current account
     const blocked = toBlock.length ? await friendsAction(me, 'block', toBlock, log) : [];
     const unblocked = toUnblock.length ? await friendsAction(me, 'unblock', toUnblock, log) : [];
+    const unfriendNow = toUnfriend.filter(id => (current.has(id) && !toUnblock.includes(id)) || blocked.includes(id));
+    const unfriended = unfriendNow.length ? await friendsAction(me, 'remove', unfriendNow, log) : [];
 
     // 3) Remember who this account blocks (to detect new blocks/unblocks next time)
     const seen = new Set(current.keys());
@@ -169,7 +188,7 @@
     store.accounts[me.steamId] = { name: me.name, lastSeen: [...seen] };
     saveStore(store);
 
-    log(`Done. Shared list has ${Object.keys(store.users).length} users. Block ${blocked.length}/${toBlock.length}, unblock ${unblocked.length}/${toUnblock.length}.`);
+    log(`Done. Shared list has ${Object.keys(store.users).length} users. Block ${blocked.length}/${toBlock.length}, unblock ${unblocked.length}/${toUnblock.length}, unfriend ${unfriended.length}/${toUnfriend.length}.`);
     log('→ Now log in to your other account, open its Blocked page and click Sync.');
   }
 
