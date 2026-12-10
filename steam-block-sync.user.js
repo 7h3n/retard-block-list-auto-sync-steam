@@ -1,10 +1,12 @@
 // ==UserScript==
 // @name         Steam Block List Sync
 // @namespace    the-end.steam-block-sync
-// @version      1.0.0
+// @version      1.0.1
 // @description  Sync block lists across multiple Steam accounts: saves the current account's block list to a shared list, then blocks anyone this account is missing.
 // @match        https://steamcommunity.com/id/*/friends/blocked*
 // @match        https://steamcommunity.com/profiles/*/friends/blocked*
+// @downloadURL  https://raw.githubusercontent.com/7h3n/retard-block-list-auto-sync-steam/main/steam-block-sync.user.js
+// @updateURL    https://raw.githubusercontent.com/7h3n/retard-block-list-auto-sync-steam/main/steam-block-sync.user.js
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        unsafeWindow
