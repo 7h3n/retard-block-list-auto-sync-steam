@@ -1,18 +1,18 @@
 # retard block list auto sync steam
 
-Tampermonkey userscript đồng bộ block list giữa nhiều acc Steam. Block hoặc unblock ai ở acc này, Sync ở acc kia thì acc kia cũng block hoặc unblock theo.
+Tampermonkey userscript that syncs your block list across multiple Steam accounts. Block or unblock someone on one account, hit Sync on the other, and it gets blocked or unblocked there too.
 
-## Cài đặt
-1. Cài extension [Tampermonkey](https://www.tampermonkey.net/).
-2. Mở file [`steam-block-sync.user.js`](steam-block-sync.user.js) → bấm **Raw** → Tampermonkey hỏi cài thì bấm **Install**.
+## Install
+1. Install the [Tampermonkey](https://www.tampermonkey.net/) extension.
+2. Open [`steam-block-sync.user.js`](steam-block-sync.user.js) → click **Raw** → click **Install** when Tampermonkey asks.
 
-## Cách dùng
-1. Acc 1: steamcommunity.com → Profile → Friends → **Blocked** → bấm **Sync**.
-2. Đổi sang acc 2 trên cùng trình duyệt → trang **Blocked** → **Sync**.
-3. Sau này mỗi lần block thêm ai thì Sync lại ở cả 2 acc.
+## Usage
+1. Account 1: steamcommunity.com → Profile → Friends → **Blocked** → click **Sync**.
+2. Switch to account 2 in the same browser → **Blocked** page → **Sync**.
+3. Whenever you block someone new, Sync again on both accounts.
 
-Nếu 2 acc dùng 2 trình duyệt hoặc 2 máy khác nhau: **Export** ở bên này, **Import** ở bên kia, rồi **Sync**.
+If the two accounts are in different browsers or on different PCs: **Export** on one side, **Import** on the other, then **Sync**.
 
-## Lưu ý
-- Script chỉ thấy người bị block trên Steam (profile → More → Block all communication). Mute trên scoreboard CS2 không tính.
-- Trước khi block hoặc unblock, script luôn hỏi xác nhận.
+## Notes
+- Only Steam blocks are synced (profile → More → Block all communication). Muting someone from the CS2 scoreboard doesn't count.
+- The script always asks for confirmation before blocking or unblocking anyone.
