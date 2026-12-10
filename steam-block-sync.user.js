@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Steam Block List Sync (2 acc)
+// @name         Steam Block List Sync
 // @namespace    the-end.steam-block-sync
 // @version      1.0.0
-// @description  Đồng bộ danh sách block giữa nhiều acc Steam: ghi block list của acc hiện tại vào kho chung, rồi block những người acc này còn thiếu.
+// @description  Sync block lists across multiple Steam accounts: saves the current account's block list to a shared list, then blocks anyone this account is missing.
 // @match        https://steamcommunity.com/id/*/friends/blocked*
 // @match        https://steamcommunity.com/profiles/*/friends/blocked*
 // @grant        GM_getValue
@@ -15,12 +15,12 @@
   'use strict';
 
   const STORE_KEY = 'blockSyncStore_v1';
-  const BATCH_SIZE = 30;      // số người block/unblock mỗi request
-  const BATCH_DELAY_MS = 2500; // nghỉ giữa các request để tránh bị Steam rate-limit
+  const BATCH_SIZE = 30;      // users blocked/unblocked per request
+  const BATCH_DELAY_MS = 2500; // pause between requests to avoid Steam rate limits
 
-  // ---------- Kho chung (lưu trong Tampermonkey, dùng chung cho mọi acc trên cùng trình duyệt) ----------
-  // users:    { steamid: { name, addedAt, addedBy } }   -> danh sách block chung
-  // accounts: { mySteamId: { name, lastSeen: [steamid...] } } -> lần sync trước acc này đang block ai
+  // ---------- Shared store (kept in the userscript manager, shared by every account in the same browser) ----------
+  // users:    { steamid: { name, addedAt, addedBy } }   -> shared block list
+  // accounts: { mySteamId: { name, lastSeen: [steamid...] } } -> who this account had blocked at its last sync
   function loadStore() {
     const s = GM_getValue(STORE_KEY, null);
     if (s && s.users && s.accounts) return s;
@@ -28,7 +28,7 @@
   }
   function saveStore(s) { GM_setValue(STORE_KEY, s); }
 
-  // ---------- Lấy thông tin acc đang đăng nhập ----------
+  // ---------- Logged-in account info ----------
   function getMe() {
     const w = unsafeWindow;
     let steamId = w.g_steamID;
@@ -41,7 +41,7 @@
     return { steamId, sessionId, name: nameEl ? nameEl.textContent.trim() : '' };
   }
 
-  // ---------- Đọc block list hiện tại từ trang ----------
+  // ---------- Read the current block list from the page ----------
   function readBlockedFromDoc(doc, mySteamId) {
     let rows = doc.querySelectorAll('.friend_block_v2[data-steamid]');
     if (!rows.length) {
@@ -67,7 +67,7 @@
     return readBlockedFromDoc(doc, me.steamId);
   }
 
-  // ---------- Gửi request block / unblock (cùng endpoint trang Friends của Steam dùng) ----------
+  // ---------- Send block / unblock requests (same endpoint Steam's Friends page uses) ----------
   async function friendsAction(me, action, ids, log) {
     const done = [];
     for (let i = 0; i < ids.length; i += BATCH_SIZE) {
@@ -116,9 +116,9 @@
 
     const myAccounts = new Set(Object.keys(store.accounts).concat(me.steamId));
 
-    const newLocal = [];      // acc này mới block thêm -> ghi vào kho chung
-    const toUnblock = [];     // acc khác đã unblock (bị xoá khỏi kho) -> unblock luôn ở acc này
-    const removedHere = [];   // acc này đã tự unblock kể từ lần sync trước -> xoá khỏi kho chung
+    const newLocal = [];      // newly blocked on this account -> add to shared list
+    const toUnblock = [];     // unblocked on another account (removed from list) -> unblock here too
+    const removedHere = [];   // unblocked on this account since last sync -> remove from shared list
 
     for (const [id, name] of current) {
       if (store.users[id]) { if (name && !store.users[id].name) store.users[id].name = name; continue; }
@@ -127,7 +127,7 @@
     }
     if (hadPrev) for (const id of prev) if (!current.has(id) && store.users[id]) removedHere.push(id);
 
-    // Không bao giờ block acc của chính mình
+    // Never block your own accounts
     const toBlock = Object.keys(store.users).filter(id => !current.has(id) && !removedHere.includes(id) && !myAccounts.has(id));
 
     const nameOf = id => (store.users[id] && store.users[id].name) || current.get(id) || id;
@@ -140,16 +140,16 @@
     log(preview);
     if (!confirm('Steam Block Sync\n\n' + preview + '\n\nTiếp tục?')) { log('Đã huỷ, không thay đổi gì.'); return; }
 
-    // 1) Cập nhật kho chung
+    // 1) Update the shared list
     const now = new Date().toISOString();
     for (const [id, name] of newLocal) store.users[id] = { name, addedAt: now, addedBy: me.steamId };
     for (const id of removedHere) delete store.users[id];
 
-    // 2) Block / unblock trên acc hiện tại
+    // 2) Block / unblock on the current account
     const blocked = toBlock.length ? await friendsAction(me, 'block', toBlock, log) : [];
     const unblocked = toUnblock.length ? await friendsAction(me, 'unblock', toUnblock, log) : [];
 
-    // 3) Ghi lại acc này đang block ai (để lần sau phát hiện block/unblock mới)
+    // 3) Remember who this account blocks (to detect new blocks/unblocks next time)
     const seen = new Set(current.keys());
     blocked.forEach(id => seen.add(id));
     unblocked.forEach(id => seen.delete(id));
@@ -160,7 +160,7 @@
     log('→ Giờ đăng nhập acc còn lại, mở trang Blocked và bấm Sync.');
   }
 
-  // ---------- Export / Import (khi 2 acc dùng 2 trình duyệt/máy khác nhau) ----------
+  // ---------- Export / Import (for accounts in different browsers/PCs) ----------
   function exportStore(log) {
     const blob = new Blob([JSON.stringify(loadStore(), null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
@@ -187,7 +187,7 @@
     input.click();
   }
 
-  // ---------- Giao diện ----------
+  // ---------- UI ----------
   const panel = document.createElement('div');
   panel.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:99999;width:380px;background:#1b2838;color:#c7d5e0;border:1px solid #66c0f4;border-radius:6px;font:12px/1.4 Arial,sans-serif;box-shadow:0 4px 16px #0008';
   panel.innerHTML = `
