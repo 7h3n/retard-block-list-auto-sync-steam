@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam Block List Sync
 // @namespace    the-end.steam-block-sync
-// @version      1.1.0
+// @version      1.2.0
 // @description  Sync block lists across multiple Steam accounts: saves the current account's block list to a shared list, then blocks anyone this account is missing.
 // @match        https://steamcommunity.com/id/*/friends*
 // @match        https://steamcommunity.com/profiles/*/friends*
@@ -16,6 +16,7 @@
 (function () {
   'use strict';
 
+  const esc = t => t.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const STORE_KEY = 'blockSyncStore_v1';
   const BATCH_SIZE = 30;      // users blocked/unblocked per request
   const BATCH_DELAY_MS = 2500; // pause between requests to avoid Steam rate limits
@@ -152,13 +153,9 @@
     const toUnfriend = [...friends.keys()].filter(id => willBeBlocked(id) && !myAccounts.has(id));
 
     const nameOf = id => (store.users[id] && store.users[id].name) || current.get(id) || friends.get(id) || '(unknown name)';
-    const line = id => `  - ${nameOf(id)}  https://steamcommunity.com/profiles/${id}`;
-    // Full lists go to the panel log; the confirm dialog shows at most MAX per section
-    const MAX = 15;
-    const section = (title, ids, max) =>
-      `${title}: ${ids.length}` +
-      (ids.length ? '\n' + ids.slice(0, max).map(line).join('\n') +
-        (ids.length > max ? `\n  ...and ${ids.length - max} more (full list in the panel)` : '') : '');
+    // Each user is shown by display name only; the name is a link to their profile (opens a new tab)
+    const line = id => `  - <a href="https://steamcommunity.com/profiles/${id}" target="_blank" rel="noopener" style="color:#66c0f4">${esc(nameOf(id))}</a>`;
+    const section = (title, ids) => `<b>${esc(title)}: ${ids.length}</b>` + (ids.length ? '\n' + ids.map(line).join('\n') : '');
     const sections = [
       ['Add to shared list', newLocal.map(([id]) => id)],
       ['Remove from shared list (unblocked on this account)', removedHere],
@@ -166,9 +163,9 @@
       ['Will UNBLOCK on this account (unblocked on another account)', toUnblock],
       ['Will UNFRIEND on this account (blocked but still a friend)', toUnfriend],
     ];
-    log(sections.map(([t, ids]) => section(t, ids, Infinity)).join('\n'));
-    const preview = sections.map(([t, ids]) => section(t, ids, MAX)).join('\n');
-    if (!confirm('Steam Block Sync\n\n' + preview + '\n\nContinue?')) { log('Cancelled, nothing changed.'); return; }
+    logHTML(sections.map(([t, ids]) => section(t, ids)).join('\n'));
+    const nothingToDo = sections.every(([, ids]) => !ids.length);
+    if (!nothingToDo && !(await askConfirm())) { log('Cancelled, nothing changed.'); return; }
 
     // 1) Update the shared list
     const now = new Date().toISOString();
@@ -189,7 +186,7 @@
     saveStore(store);
 
     log(`Done. Shared list has ${Object.keys(store.users).length} users. Block ${blocked.length}/${toBlock.length}, unblock ${unblocked.length}/${toUnblock.length}, unfriend ${unfriended.length}/${toUnfriend.length}.`);
-    log('→ Now log in to your other account, open its Blocked page and click Sync.');
+    log('→ Now log in to your other account, open its Friends page and click Sync.');
   }
 
   // ---------- Export / Import (for accounts in different browsers/PCs) ----------
@@ -230,17 +227,33 @@
       <button data-a="import">Import</button>
       <button data-a="list">View shared list</button>
     </div>
-    <pre style="margin:0;padding:8px 10px;max-height:260px;overflow:auto;white-space:pre-wrap;border-top:1px solid #2a475e"></pre>`;
+    <pre style="margin:0;padding:8px 10px;max-height:360px;overflow:auto;white-space:pre-wrap;border-top:1px solid #2a475e"></pre>`;
   panel.querySelectorAll('button').forEach(b => b.style.cssText = 'background:#2a475e;color:#fff;border:0;padding:5px 10px;border-radius:3px;cursor:pointer');
   document.body.appendChild(panel);
   const out = panel.querySelector('pre');
   // Log text into the panel; profile URLs become clickable links
-  const esc = t => t.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-  const log = msg => {
-    out.insertAdjacentHTML('beforeend', esc(String(msg)).replace(/https:\/\/steamcommunity\.com\/profiles\/\d{17}/g,
-      u => `<a href="${u}" target="_blank" style="color:#66c0f4">${u}</a>`) + '\n');
-    out.scrollTop = out.scrollHeight;
-  };
+  // Plain text log, and HTML log for lines that contain profile links
+  const logHTML = html => { out.insertAdjacentHTML('beforeend', html + '\n'); out.scrollTop = out.scrollHeight; };
+  const log = msg => logHTML(esc(String(msg)));
+
+  // In-panel confirmation (the browser's confirm() box can't show clickable links)
+  function askConfirm() {
+    return new Promise(resolve => {
+      const box = document.createElement('div');
+      box.style.cssText = 'padding:8px 10px;border-top:1px solid #2a475e;display:flex;gap:6px;align-items:center';
+      box.innerHTML = '<span style="flex:1">Continue?</span><button data-c="1">Continue</button><button data-c="0">Cancel</button>';
+      box.querySelectorAll('button').forEach(b => b.style.cssText = 'background:#2a475e;color:#fff;border:0;padding:5px 10px;border-radius:3px;cursor:pointer');
+      box.querySelector('[data-c="1"]').style.background = '#5c7e10';
+      box.addEventListener('click', e => {
+        const c = e.target.getAttribute && e.target.getAttribute('data-c');
+        if (c === null) return;
+        box.remove();
+        resolve(c === '1');
+      });
+      panel.appendChild(box);
+      out.scrollTop = out.scrollHeight;
+    });
+  }
 
   let busy = false;
   panel.addEventListener('click', async e => {
@@ -254,7 +267,7 @@
       else if (a === 'list') {
         const s = loadStore();
         const ids = Object.keys(s.users);
-        log(`Shared list (${ids.length}):\n` + ids.map(id => `  ${s.users[id].name || '?'}  ${id}`).join('\n'));
+        logHTML(`<b>Shared list (${ids.length}):</b>\n` + ids.map(id => `  - <a href="https://steamcommunity.com/profiles/${id}" target="_blank" rel="noopener" style="color:#66c0f4">${esc(s.users[id].name || '(unknown name)')}</a>`).join('\n'));
         log(`Synced accounts: ${Object.entries(s.accounts).map(([id, v]) => (v.name || '?') + ' ' + id).join(', ')}`);
       }
     } catch (err) { log('Error: ' + err.message); }
