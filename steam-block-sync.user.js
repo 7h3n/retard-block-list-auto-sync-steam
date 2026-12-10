@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam Block List Sync
 // @namespace    the-end.steam-block-sync
-// @version      1.0.1
+// @version      1.0.2
 // @description  Sync block lists across multiple Steam accounts: saves the current account's block list to a shared list, then blocks anyone this account is missing.
 // @match        https://steamcommunity.com/id/*/friends/blocked*
 // @match        https://steamcommunity.com/profiles/*/friends/blocked*
@@ -64,7 +64,7 @@
 
   async function fetchBlocked(me) {
     const res = await fetch(`https://steamcommunity.com/profiles/${me.steamId}/friends/blocked/`, { credentials: 'include' });
-    if (!res.ok) throw new Error('Không tải được trang blocked: HTTP ' + res.status);
+    if (!res.ok) throw new Error('Could not load the Blocked page: HTTP ' + res.status);
     const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
     return readBlockedFromDoc(doc, me.steamId);
   }
@@ -92,10 +92,10 @@
         });
         let ok = res.ok;
         try { const j = await res.clone().json(); if (j && j.success !== undefined) ok = ok && (j.success === 1 || j.success === true); } catch (_) {}
-        if (ok) { done.push(...chunk); log(`✔ ${action} ${chunk.length} người (${done.length}/${ids.length})`); }
-        else log(`✘ ${action} lỗi HTTP ${res.status} cho ${chunk.length} người`);
+        if (ok) { done.push(...chunk); log(`✔ ${action} ${chunk.length} users (${done.length}/${ids.length})`); }
+        else log(`✘ ${action} failed: HTTP ${res.status} for ${chunk.length} users`);
       } catch (e) {
-        log(`✘ ${action} lỗi mạng: ${e.message}`);
+        log(`✘ ${action} network error: ${e.message}`);
       }
       if (i + BATCH_SIZE < ids.length) await new Promise(r => setTimeout(r, BATCH_DELAY_MS));
     }
@@ -105,8 +105,8 @@
   // ---------- Logic sync ----------
   async function sync(log) {
     const me = getMe();
-    if (!me.steamId || !me.sessionId) { log('Không lấy được SteamID/sessionid — bạn đã đăng nhập chưa?'); return; }
-    log(`Acc hiện tại: ${me.name || ''} (${me.steamId})`);
+    if (!me.steamId || !me.sessionId) { log('Could not get SteamID/sessionid. Are you logged in?'); return; }
+    log(`Current account: ${me.name || ''} (${me.steamId})`);
 
     const store = loadStore();
     const acc = store.accounts[me.steamId] || { name: me.name, lastSeen: null };
@@ -114,7 +114,7 @@
     const hadPrev = Array.isArray(acc.lastSeen);
 
     const current = await fetchBlocked(me);
-    log(`Acc này đang block ${current.size} người.`);
+    log(`This account currently blocks ${current.size} users.`);
 
     const myAccounts = new Set(Object.keys(store.accounts).concat(me.steamId));
 
@@ -134,13 +134,13 @@
 
     const nameOf = id => (store.users[id] && store.users[id].name) || current.get(id) || id;
     const preview = [
-      `Ghi thêm vào danh sách chung: ${newLocal.length}`,
-      `Xoá khỏi danh sách chung (acc này đã unblock): ${removedHere.length}` + (removedHere.length ? '\n  - ' + removedHere.map(nameOf).join('\n  - ') : ''),
-      `Sẽ BLOCK trên acc này: ${toBlock.length}` + (toBlock.length ? '\n  - ' + toBlock.slice(0, 40).map(nameOf).join('\n  - ') + (toBlock.length > 40 ? '\n  ...' : '') : ''),
-      `Sẽ UNBLOCK trên acc này (acc kia đã unblock): ${toUnblock.length}` + (toUnblock.length ? '\n  - ' + toUnblock.map(nameOf).join('\n  - ') : ''),
+      `Add to shared list: ${newLocal.length}`,
+      `Remove from shared list (unblocked on this account): ${removedHere.length}` + (removedHere.length ? '\n  - ' + removedHere.map(nameOf).join('\n  - ') : ''),
+      `Will BLOCK on this account: ${toBlock.length}` + (toBlock.length ? '\n  - ' + toBlock.slice(0, 40).map(nameOf).join('\n  - ') + (toBlock.length > 40 ? '\n  ...' : '') : ''),
+      `Will UNBLOCK on this account (unblocked on another account): ${toUnblock.length}` + (toUnblock.length ? '\n  - ' + toUnblock.map(nameOf).join('\n  - ') : ''),
     ].join('\n');
     log(preview);
-    if (!confirm('Steam Block Sync\n\n' + preview + '\n\nTiếp tục?')) { log('Đã huỷ, không thay đổi gì.'); return; }
+    if (!confirm('Steam Block Sync\n\n' + preview + '\n\nContinue?')) { log('Cancelled, nothing changed.'); return; }
 
     // 1) Update the shared list
     const now = new Date().toISOString();
@@ -158,8 +158,8 @@
     store.accounts[me.steamId] = { name: me.name, lastSeen: [...seen] };
     saveStore(store);
 
-    log(`Xong. Danh sách chung có ${Object.keys(store.users).length} người. Block ${blocked.length}/${toBlock.length}, unblock ${unblocked.length}/${toUnblock.length}.`);
-    log('→ Giờ đăng nhập acc còn lại, mở trang Blocked và bấm Sync.');
+    log(`Done. Shared list has ${Object.keys(store.users).length} users. Block ${blocked.length}/${toBlock.length}, unblock ${unblocked.length}/${toUnblock.length}.`);
+    log('→ Now log in to your other account, open its Blocked page and click Sync.');
   }
 
   // ---------- Export / Import (for accounts in different browsers/PCs) ----------
@@ -169,7 +169,7 @@
     a.href = URL.createObjectURL(blob);
     a.download = 'steam-block-sync.json';
     a.click();
-    log('Đã xuất file steam-block-sync.json');
+    log('Exported steam-block-sync.json');
   }
   function importStore(log) {
     const input = document.createElement('input');
@@ -183,8 +183,8 @@
         for (const [id, v] of Object.entries(data.users || {})) if (!store.users[id]) { store.users[id] = v; added++; }
         for (const [id, v] of Object.entries(data.accounts || {})) if (!store.accounts[id]) store.accounts[id] = { name: v.name, lastSeen: null };
         saveStore(store);
-        log(`Đã nhập: thêm ${added} người vào danh sách chung. Bấm Sync để block.`);
-      } catch (e) { log('File không hợp lệ: ' + e.message); }
+        log(`Imported: added ${added} users to the shared list. Click Sync to block them.`);
+      } catch (e) { log('Invalid file: ' + e.message); }
     };
     input.click();
   }
@@ -198,7 +198,7 @@
       <button data-a="sync">Sync</button>
       <button data-a="export">Export</button>
       <button data-a="import">Import</button>
-      <button data-a="list">Xem danh sách chung</button>
+      <button data-a="list">View shared list</button>
     </div>
     <pre style="margin:0;padding:8px 10px;max-height:260px;overflow:auto;white-space:pre-wrap;border-top:1px solid #2a475e"></pre>`;
   panel.querySelectorAll('button').forEach(b => b.style.cssText = 'background:#2a475e;color:#fff;border:0;padding:5px 10px;border-radius:3px;cursor:pointer');
@@ -218,12 +218,12 @@
       else if (a === 'list') {
         const s = loadStore();
         const ids = Object.keys(s.users);
-        log(`Danh sách chung (${ids.length}):\n` + ids.map(id => `  ${s.users[id].name || '?'}  ${id}`).join('\n'));
-        log(`Các acc đã sync: ${Object.entries(s.accounts).map(([id, v]) => (v.name || '?') + ' ' + id).join(', ')}`);
+        log(`Shared list (${ids.length}):\n` + ids.map(id => `  ${s.users[id].name || '?'}  ${id}`).join('\n'));
+        log(`Synced accounts: ${Object.entries(s.accounts).map(([id, v]) => (v.name || '?') + ' ' + id).join(', ')}`);
       }
-    } catch (err) { log('Lỗi: ' + err.message); }
+    } catch (err) { log('Error: ' + err.message); }
     busy = false;
   });
 
-  log('Sẵn sàng. Bấm Sync trên acc này, rồi đổi sang acc kia và Sync lần nữa.');
+  log('Ready. Click Sync on this account, then switch to your other account and Sync again.');
 })();
