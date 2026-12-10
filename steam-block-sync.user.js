@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam Block List Sync
 // @namespace    the-end.steam-block-sync
-// @version      1.0.2
+// @version      1.0.3
 // @description  Sync block lists across multiple Steam accounts: saves the current account's block list to a shared list, then blocks anyone this account is missing.
 // @match        https://steamcommunity.com/id/*/friends/blocked*
 // @match        https://steamcommunity.com/profiles/*/friends/blocked*
@@ -66,7 +66,10 @@
     const res = await fetch(`https://steamcommunity.com/profiles/${me.steamId}/friends/blocked/`, { credentials: 'include' });
     if (!res.ok) throw new Error('Could not load the Blocked page: HTTP ' + res.status);
     const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
-    return readBlockedFromDoc(doc, me.steamId);
+    const fetched = readBlockedFromDoc(doc, me.steamId);
+    if (fetched.size) return fetched;
+    // Fallback: read the Blocked page that is currently open
+    return readBlockedFromDoc(document, me.steamId);
   }
 
   // ---------- Send block / unblock requests (same endpoint Steam's Friends page uses) ----------
@@ -132,14 +135,22 @@
     // Never block your own accounts
     const toBlock = Object.keys(store.users).filter(id => !current.has(id) && !removedHere.includes(id) && !myAccounts.has(id));
 
-    const nameOf = id => (store.users[id] && store.users[id].name) || current.get(id) || id;
-    const preview = [
-      `Add to shared list: ${newLocal.length}`,
-      `Remove from shared list (unblocked on this account): ${removedHere.length}` + (removedHere.length ? '\n  - ' + removedHere.map(nameOf).join('\n  - ') : ''),
-      `Will BLOCK on this account: ${toBlock.length}` + (toBlock.length ? '\n  - ' + toBlock.slice(0, 40).map(nameOf).join('\n  - ') + (toBlock.length > 40 ? '\n  ...' : '') : ''),
-      `Will UNBLOCK on this account (unblocked on another account): ${toUnblock.length}` + (toUnblock.length ? '\n  - ' + toUnblock.map(nameOf).join('\n  - ') : ''),
-    ].join('\n');
-    log(preview);
+    const nameOf = id => (store.users[id] && store.users[id].name) || current.get(id) || '(unknown name)';
+    const line = id => `  - ${nameOf(id)}  https://steamcommunity.com/profiles/${id}`;
+    // Full lists go to the panel log; the confirm dialog shows at most MAX per section
+    const MAX = 15;
+    const section = (title, ids, max) =>
+      `${title}: ${ids.length}` +
+      (ids.length ? '\n' + ids.slice(0, max).map(line).join('\n') +
+        (ids.length > max ? `\n  ...and ${ids.length - max} more (full list in the panel)` : '') : '');
+    const sections = [
+      ['Add to shared list', newLocal.map(([id]) => id)],
+      ['Remove from shared list (unblocked on this account)', removedHere],
+      ['Will BLOCK on this account', toBlock],
+      ['Will UNBLOCK on this account (unblocked on another account)', toUnblock],
+    ];
+    log(sections.map(([t, ids]) => section(t, ids, Infinity)).join('\n'));
+    const preview = sections.map(([t, ids]) => section(t, ids, MAX)).join('\n');
     if (!confirm('Steam Block Sync\n\n' + preview + '\n\nContinue?')) { log('Cancelled, nothing changed.'); return; }
 
     // 1) Update the shared list
@@ -204,7 +215,13 @@
   panel.querySelectorAll('button').forEach(b => b.style.cssText = 'background:#2a475e;color:#fff;border:0;padding:5px 10px;border-radius:3px;cursor:pointer');
   document.body.appendChild(panel);
   const out = panel.querySelector('pre');
-  const log = msg => { out.textContent += msg + '\n'; out.scrollTop = out.scrollHeight; };
+  // Log text into the panel; profile URLs become clickable links
+  const esc = t => t.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const log = msg => {
+    out.insertAdjacentHTML('beforeend', esc(String(msg)).replace(/https:\/\/steamcommunity\.com\/profiles\/\d{17}/g,
+      u => `<a href="${u}" target="_blank" style="color:#66c0f4">${u}</a>`) + '\n');
+    out.scrollTop = out.scrollHeight;
+  };
 
   let busy = false;
   panel.addEventListener('click', async e => {
