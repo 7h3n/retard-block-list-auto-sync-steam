@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam Block List Sync
 // @namespace    the-end.steam-block-sync
-// @version      1.2.0
+// @version      1.3.0
 // @description  Sync block lists across multiple Steam accounts: saves the current account's block list to a shared list, then blocks anyone this account is missing.
 // @match        https://steamcommunity.com/id/*/friends*
 // @match        https://steamcommunity.com/profiles/*/friends*
@@ -152,6 +152,8 @@
     const willBeBlocked = id => (current.has(id) && !toUnblock.includes(id)) || toBlock.includes(id);
     const toUnfriend = [...friends.keys()].filter(id => willBeBlocked(id) && !myAccounts.has(id));
 
+    await fillNames(toBlock.filter(id => store.users[id] && !store.users[id].name), store, log);
+
     const nameOf = id => (store.users[id] && store.users[id].name) || current.get(id) || friends.get(id) || '(unknown name)';
     // Each user is shown by display name only; the name is a link to their profile (opens a new tab)
     const line = id => `  - <a href="https://steamcommunity.com/profiles/${id}" target="_blank" rel="noopener" style="color:#66c0f4">${esc(nameOf(id))}</a>`;
@@ -184,9 +186,66 @@
     unblocked.forEach(id => seen.delete(id));
     store.accounts[me.steamId] = { name: me.name, lastSeen: [...seen] };
     saveStore(store);
+    exportBlockList(store, log);
 
     log(`Done. Shared list has ${Object.keys(store.users).length} users. Block ${blocked.length}/${toBlock.length}, unblock ${unblocked.length}/${toUnblock.length}, unfriend ${unfriended.length}/${toUnfriend.length}.`);
     log('→ Now log in to your other account, open its Friends page and click Sync.');
+  }
+
+  // ---------- Look up display names for SteamIDs we only know by number ----------
+  async function fillNames(ids, store, log) {
+    if (!ids.length) return;
+    log(`Looking up names for ${ids.length} users...`);
+    let i = 0, done = 0, stop = false;
+    const worker = async () => {
+      while (!stop && i < ids.length) {
+        const id = ids[i++];
+        try {
+          const res = await fetch(`https://steamcommunity.com/profiles/${id}/?xml=1`, { credentials: 'include' });
+          if (res.status === 429) { stop = true; log('Steam is rate limiting name lookups, showing the rest as unknown.'); break; }
+          const m = (await res.text()).match(/<steamID><!\[CDATA\[([\s\S]*?)\]\]><\/steamID>/);
+          if (m && m[1]) store.users[id].name = m[1];
+        } catch (_) {}
+        if (++done % 50 === 0) log(`  ${done}/${ids.length}`);
+        await new Promise(r => setTimeout(r, 300));
+      }
+    };
+    await Promise.all([worker(), worker(), worker(), worker()]);
+    saveStore(store);
+  }
+
+  // ---------- Bridge to cs2-mute-sync ----------
+  // Download the shared block list so cs2-mute-sync can mute these players in CS2.
+  // Only downloads when the list changed since the last download.
+  function exportBlockList(store, log) {
+    const ids = Object.keys(store.users).sort();
+    const key = ids.join(',');
+    if (store.lastExportedList === key) return;
+    const blob = new Blob([JSON.stringify({ steamids: ids }, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'steam-block-list.json';
+    a.click();
+    store.lastExportedList = key;
+    saveStore(store);
+    log(`Saved steam-block-list.json (${ids.length} users) for cs2-mute-sync.`);
+  }
+
+  // cs2-mute-sync opens .../friends/#import=<id>,<id>,... with players muted in CS2.
+  // Add them to the shared list; the Sync that follows asks before blocking anyone.
+  function takeImportFromUrl(log) {
+    const m = location.hash.match(/^#import=([\d,]+)$/);
+    if (!m) return false;
+    history.replaceState(null, '', location.pathname + location.search);
+    const store = loadStore();
+    const now = new Date().toISOString();
+    let added = 0;
+    for (const id of m[1].split(',')) {
+      if (/^\d{17}$/.test(id) && !store.users[id]) { store.users[id] = { name: '', addedAt: now, addedBy: 'cs2-mute-sync' }; added++; }
+    }
+    saveStore(store);
+    log(`Imported ${added} players muted in CS2.`);
+    return true;
   }
 
   // ---------- Export / Import (for accounts in different browsers/PCs) ----------
@@ -275,4 +334,10 @@
   });
 
   log('Ready. Click Sync on this account, then switch to your other account and Sync again.');
+
+  // Opened by cs2-mute-sync: import the muted players, then start a Sync right away
+  if (takeImportFromUrl(log)) {
+    busy = true;
+    sync(log).catch(err => log('Error: ' + err.message)).finally(() => { busy = false; });
+  }
 })();
