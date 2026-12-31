@@ -25,19 +25,21 @@ $DryRun = $Mode -eq '-DryRun'
 
 $SteamId64Base   = [UInt64]76561197960265728
 $MaxRemovals     = 5      # more unmutes than this in one account at once = something went wrong, don't trust it
+$Port            = 27186  # the userscript sends the Steam block list to this port, on this PC only
 $DataDir         = Join-Path $env:APPDATA 'cs2-mute-sync'
 $BackupDir       = Join-Path $DataDir 'backup'
 $LogFile         = Join-Path $DataDir 'log.txt'
 $RunKey          = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $RunName         = 'Steam'
 $OriginalRunFile = Join-Path $DataDir 'steam-run-original.txt'
-$AliasLine       = 'alias q "host_writeconfig; quit"'
 $Kv3Header       = '<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->'
 $ImportUrl       = 'https://steamcommunity.com/my/friends/#import='
 $Utf8NoBom       = New-Object System.Text.UTF8Encoding $false
 $ScriptPath      = $PSCommandPath
-$SelfArgs        = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`""
-$SelfCommand     = "powershell.exe $SelfArgs"
+# Windows Terminal ignores -WindowStyle Hidden, so run inside a console host that has no window at all
+$SelfExe         = Join-Path $env:SystemRoot 'System32\conhost.exe'
+$SelfArgs        = "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$ScriptPath`""
+$SelfCommand     = "$SelfExe $SelfArgs"
 
 New-Item -ItemType Directory -Force -Path $DataDir, $BackupDir | Out-Null
 $StateDir = if ($DryRun) { Join-Path $DataDir 'dryrun' } else { $DataDir }
@@ -48,7 +50,7 @@ if ($DryRun) {
     Get-ChildItem $DataDir -File -Filter '*.txt' | Where-Object { $_.Name -ne 'log.txt' } | Copy-Item -Destination $StateDir
 }
 $MasterFile    = Join-Path $StateDir 'muted.txt'        # shared mute list (SteamID64, one per line)
-$SentFile      = Join-Path $StateDir 'sent.txt'         # IDs already sent to the browser for blocking
+$BlockListFile = Join-Path $StateDir 'block-list.txt'   # Steam block list, last one received from the userscript
 $BlockSeenFile = Join-Path $StateDir 'block-seen.txt'   # IDs already taken from the Steam block list file
 
 function Write-Log([string]$Message) {
@@ -182,35 +184,25 @@ function Merge-Account([string]$AccountId, $FileMap, $Master) {
     Write-Log "account $AccountId : $($FileMap.Count) in file, +$added new mutes, -$removed unmutes"
 }
 
-function Get-DownloadsPath {
-    try { $p = (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path; if ($p) { return $p } } catch {}
-    return (Join-Path $env:USERPROFILE 'Downloads')
-}
-# Steam block list saved by the userscript -> mute them too (only IDs not taken before,
+# Steam block list received from the userscript -> mute them too (only IDs not taken before,
 # so an in-game unmute is not undone)
-function Merge-BlockList($Master, $Sent) {
-    $file = Get-ChildItem (Get-DownloadsPath) -Filter 'steam-block-list*.json' -ErrorAction SilentlyContinue |
-        Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if (-not $file) { return }
+function Merge-BlockList($Master) {
+    if (-not (Test-Path $BlockListFile)) { return }
     $seen = Read-IdSet $BlockSeenFile
     $added = 0
-    foreach ($m in [regex]::Matches([IO.File]::ReadAllText($file.FullName), '\d{17}')) {
-        if ($seen.Add($m.Value)) {
-            [void]$Sent.Add($m.Value)        # already blocked on Steam, no need to send it back
-            if ($Master.Add($m.Value)) { $added++ }
-        }
+    foreach ($id in (Read-IdSet $BlockListFile)) {
+        if ($seen.Add($id) -and $Master.Add($id)) { $added++ }
     }
     Write-IdSet $BlockSeenFile $seen
-    if ($added) { Write-Log "block list $($file.Name): +$added new mutes" }
+    if ($added) { Write-Log "Steam block list: +$added new mutes" }
 }
 
 # Build the shared list and work out what each account's file should contain
 function Get-SyncPlan {
     $master = Read-IdSet $MasterFile
-    $sent = Read-IdSet $SentFile
     $accounts = @(Get-AccountIds)
     foreach ($acct in $accounts) { Merge-Account $acct (Read-VoiceBan (Get-VoiceBanPath $acct)) $master }
-    Merge-BlockList $master $sent
+    Merge-BlockList $master
     foreach ($id in @(Get-OwnSteamIds)) { [void]$master.Remove($id) }
 
     $plan = @()
@@ -231,7 +223,7 @@ function Get-SyncPlan {
         foreach ($id in @($map.Keys)) { if (-not $master.Contains($id)) { $map.Remove($id); $changes++ } }
         $plan += [pscustomobject]@{ Account = $acct; Map = $map; Before = $before; Changes = $changes }
     }
-    return [pscustomobject]@{ Master = $master; Sent = $sent; Plan = $plan }
+    return [pscustomobject]@{ Master = $master; Plan = $plan }
 }
 
 function Invoke-Sync {
@@ -249,44 +241,99 @@ function Invoke-Sync {
         Write-IdSet (Get-SeenFile $p.Account) $now
     }
     Write-IdSet $MasterFile $s.Master
-    Write-IdSet $SentFile $s.Sent
 }
 
-# Players muted in game who are not blocked on Steam yet -> open the userscript's import page
+# Players muted in game who are not on the received Steam block list yet -> open the userscript's import page.
+# Being opened in the browser proves nothing: they count as done only once the userscript sends a block list with them in it,
+# so anyone you did not block is sent again on the next run.
+# Windows only opens links up to about 2048 characters, so open a small local page that forwards to the long link.
 function Send-ToBrowser {
     $master = Read-IdSet $MasterFile
-    $sent = Read-IdSet $SentFile
-    $toSend = @($master | Where-Object { -not $sent.Contains($_) } | Sort-Object)
-    if ($toSend.Count -eq 0) { return }
-    $url = $ImportUrl + ($toSend -join ',')
-    if ($DryRun) { [IO.File]::WriteAllText((Join-Path $StateDir 'import-url.txt'), $url, $Utf8NoBom) }
-    else { Start-Process $url }
-    foreach ($id in $toSend) { [void]$sent.Add($id) }
-    Write-IdSet $SentFile $sent
-    Write-Log "$(if ($DryRun) { 'would send' } else { 'sent' }) $($toSend.Count) players to the browser for blocking"
+    $blocked = Read-IdSet $BlockSeenFile
+    $blocked.UnionWith((Read-IdSet $BlockListFile))
+    $pending = @($master | Where-Object { -not $blocked.Contains($_) } | Sort-Object)
+    if ($pending.Count -eq 0) { return }
+    $url = $ImportUrl + ($pending -join ',')
+    $page = Join-Path $StateDir 'import.html'
+    [IO.File]::WriteAllText($page, "<!DOCTYPE html><meta charset=`"utf-8`"><title>cs2-mute-sync</title><script>location.replace(`"$url`")</script>", $Utf8NoBom)
+    if (-not $DryRun) { Start-Process $page }
+    Write-Log "$(if ($DryRun) { 'would open' } else { 'opened' }) the browser with $($pending.Count) muted players not blocked on Steam yet"
 }
 
-# ---------- CS2 config: alias q = save settings, then quit ----------
-function Set-QuitAlias {
-    $cfg = Join-Path (Get-SteamPath) 'steamapps\common\Counter-Strike Global Offensive\game\csgo\cfg'
-    if (-not (Test-Path $cfg)) {
-        # CS2 installed in another Steam library: look it up in libraryfolders.vdf
-        $vdf = Join-Path (Get-SteamPath) 'steamapps\libraryfolders.vdf'
-        if (Test-Path $vdf) {
-            foreach ($m in [regex]::Matches([IO.File]::ReadAllText($vdf), '"path"\s*"([^"]+)"')) {
-                $c = Join-Path ($m.Groups[1].Value -replace '\\\\', '\') 'steamapps\common\Counter-Strike Global Offensive\game\csgo\cfg'
-                if (Test-Path $c) { $cfg = $c; break }
-            }
+# ---------- Receive the Steam block list from the userscript ----------
+# A tiny HTTP server on 127.0.0.1. Requests need the X-Cs2-Mute-Sync header: a userscript can set it,
+# but a random website can't without a CORS preflight, which is always refused here.
+function Send-QuitToListener {
+    try {
+        $r = [Net.WebRequest]::Create("http://127.0.0.1:$Port/quit")
+        $r.Method = 'POST'; $r.Timeout = 3000; $r.ContentLength = 0; $r.Proxy = $null
+        $r.Headers.Add('X-Cs2-Mute-Sync', '1')
+        $r.GetResponse().Close()
+    } catch {}   # nothing was listening
+}
+function Start-Listener {
+    Send-QuitToListener   # an earlier run may still be waiting in the background
+    for ($i = 0; $i -lt 10; $i++) {
+        try {
+            $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), $Port
+            $l.Start()
+            return $l
+        } catch { Start-Sleep -Milliseconds 500 }
+    }
+    Write-Log "port $Port is in use, can't receive block lists from the browser"
+    return $null
+}
+# Handles one request. Returns $true when asked to quit.
+function Receive-Request($Client) {
+    $Client.ReceiveTimeout = 5000
+    $Client.SendTimeout = 5000
+    $stream = $Client.GetStream()
+    $data = New-Object IO.MemoryStream
+    $buffer = New-Object byte[] 65536
+    $head = $null; $bodyStart = 0; $length = 0
+    while ($true) {
+        $n = $stream.Read($buffer, 0, $buffer.Length)
+        if ($n -le 0) { break }
+        $data.Write($buffer, 0, $n)
+        if ($data.Length -gt 4MB) { break }
+        $text = [Text.Encoding]::ASCII.GetString($data.ToArray())
+        if ($null -eq $head) {
+            $end = $text.IndexOf("`r`n`r`n")
+            if ($end -lt 0) { continue }
+            $head = $text.Substring(0, $end)
+            $bodyStart = $end + 4
+            $m = [regex]::Match($head, '(?im)^Content-Length:\s*(\d{1,9})')
+            if ($m.Success) { $length = [int]$m.Groups[1].Value }
+        }
+        if ($text.Length -ge $bodyStart + $length) { break }
+    }
+    $status = '403 Forbidden'; $quit = $false
+    if ($head -match '(?im)^X-Cs2-Mute-Sync:') {
+        if ($head -match '^POST /quit ') { $status = '200 OK'; $quit = $true }
+        elseif ($head -match '^POST /block-list ' -and $text.Length -ge $bodyStart + $length) {
+            $ids = New-Object 'System.Collections.Generic.HashSet[string]'
+            foreach ($m in [regex]::Matches($text.Substring($bodyStart, $length), '\b\d{17}\b')) { [void]$ids.Add($m.Value) }
+            Write-IdSet $BlockListFile $ids
+            Write-Log "received Steam block list: $($ids.Count) players"
+            $status = '200 OK'
         }
     }
-    if (-not (Test-Path $cfg)) { Write-Log 'CS2 cfg folder not found, alias q not added'; return }
-    $autoexec = Join-Path $cfg 'autoexec.cfg'
-    $text = if (Test-Path $autoexec) { [IO.File]::ReadAllText($autoexec) } else { '' }
-    if ($text -match [regex]::Escape($AliasLine)) { return }
-    if ($DryRun) { Write-Log "would add alias q to $autoexec"; return }
-    if ($text -and -not $text.EndsWith("`n")) { $text += "`r`n" }
-    [IO.File]::WriteAllText($autoexec, $text + $AliasLine + "`r`n", $Utf8NoBom)
-    Write-Log "added alias q to $autoexec"
+    $reply = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $status`r`nContent-Length: 0`r`nConnection: close`r`n`r`n")
+    $stream.Write($reply, 0, $reply.Length)
+    return $quit
+}
+function Wait-BlockList($Listener) {
+    # Steam may put its own startup entry back; take it over again once Steam is up
+    $takeOver = (Get-Date).AddSeconds(60)
+    while ($true) {
+        if ($takeOver -and (Get-Date) -gt $takeOver) {
+            $takeOver = $null
+            try { Set-RunToSelf } catch { Write-Log "startup entry error: $_" }
+        }
+        if (-not $Listener.Pending()) { Start-Sleep -Milliseconds 500; continue }
+        $client = $Listener.AcceptTcpClient()
+        try { if (Receive-Request $client) { return } } catch { Write-Log "request error: $_" } finally { $client.Close() }
+    }
 }
 
 # ---------- Steam startup entry ----------
@@ -300,24 +347,19 @@ function Set-RunToSelf {
 }
 
 function Install {
-    # start from a clean state; earlier state files are kept in a folder next to them
-    $old = Join-Path $DataDir ('old-state-{0:yyyyMMdd-HHmmss}' -f (Get-Date))
-    $stateFiles = @(Get-ChildItem $DataDir -File | Where-Object { $_.Name -match '^(muted|sent|block-seen|seen-\d+)\.txt$' })
-    if ($stateFiles.Count) { New-Item -ItemType Directory -Force -Path $old | Out-Null; $stateFiles | Move-Item -Destination $old }
-
     Set-RunToSelf
     $shell = New-Object -ComObject WScript.Shell
     $lnk = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'Steam (sync).lnk'))
-    $lnk.TargetPath = 'powershell.exe'
+    $lnk.TargetPath = $SelfExe
     $lnk.Arguments = $SelfArgs
     $lnk.IconLocation = "$(Get-SteamExe),0"
     $lnk.WindowStyle = 7
     $lnk.Save()
     Write-Log 'created desktop shortcut "Steam (sync)"'
-    Set-QuitAlias
 }
 
 function Uninstall {
+    Send-QuitToListener
     $orig = if (Test-Path $OriginalRunFile) { [IO.File]::ReadAllText($OriginalRunFile) } else { "`"$(Get-SteamExe)`" -silent" }
     Set-ItemProperty $RunKey -Name $RunName -Value $orig
     Remove-Item (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Steam (sync).lnk') -ErrorAction SilentlyContinue
@@ -330,7 +372,7 @@ if ($Mode -eq '-Uninstall') { Uninstall; exit }
 
 Write-Log '---- start'
 if ($DryRun) {
-    try { Invoke-Sync; Send-ToBrowser; Set-QuitAlias } catch { Write-Log "error: $_" }
+    try { Invoke-Sync; Send-ToBrowser } catch { Write-Log "error: $_" }
     Write-Log '---- end'
     exit
 }
@@ -343,9 +385,14 @@ try {
 
 # Whatever happened above, Steam must end up running
 try { Start-Steam } catch { Write-Log "could not start Steam: $_" }
+$listener = $null
+try { $listener = Start-Listener } catch { Write-Log "listener error: $_" }
 try { Send-ToBrowser } catch { Write-Log "browser error: $_" }
-try { Set-QuitAlias } catch { Write-Log "alias error: $_" }
 
-# Steam may put its own startup entry back; take it over again once Steam is up
-try { Start-Sleep -Seconds 60; Set-RunToSelf } catch { Write-Log "startup entry error: $_" }
+# Stay in the background and wait for block lists from the userscript
+if ($listener) {
+    try { Wait-BlockList $listener } catch { Write-Log "listener error: $_" } finally { $listener.Stop() }
+} else {
+    try { Start-Sleep -Seconds 60; Set-RunToSelf } catch { Write-Log "startup entry error: $_" }
+}
 Write-Log '---- end'
