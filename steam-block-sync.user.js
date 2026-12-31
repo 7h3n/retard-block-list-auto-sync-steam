@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam Block List Sync
 // @namespace    the-end.steam-block-sync
-// @version      1.3.0
+// @version      1.4.0
 // @description  Sync block lists across multiple Steam accounts: saves the current account's block list to a shared list, then blocks anyone this account is missing.
 // @match        https://steamcommunity.com/id/*/friends*
 // @match        https://steamcommunity.com/profiles/*/friends*
@@ -9,7 +9,9 @@
 // @updateURL    https://raw.githubusercontent.com/7h3n/retard-block-list-auto-sync-steam/main/steam-block-sync.user.js
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
+// @connect      127.0.0.1
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -186,7 +188,7 @@
     unblocked.forEach(id => seen.delete(id));
     store.accounts[me.steamId] = { name: me.name, lastSeen: [...seen] };
     saveStore(store);
-    exportBlockList(store, log);
+    sendBlockList(store, log);
 
     log(`Done. Shared list has ${Object.keys(store.users).length} users. Block ${blocked.length}/${toBlock.length}, unblock ${unblocked.length}/${toUnblock.length}, unfriend ${unfriended.length}/${toUnfriend.length}.`);
     log('→ Now log in to your other account, open its Friends page and click Sync.');
@@ -215,20 +217,26 @@
   }
 
   // ---------- Bridge to cs2-mute-sync ----------
-  // Download the shared block list so cs2-mute-sync can mute these players in CS2.
-  // Only downloads when the list changed since the last download.
-  function exportBlockList(store, log) {
-    const ids = Object.keys(store.users).sort();
-    const key = ids.join(',');
-    if (store.lastExportedList === key) return;
-    const blob = new Blob([JSON.stringify({ steamids: ids }, null, 2)], { type: 'application/json' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = 'steam-block-list.json';
-    a.click();
-    store.lastExportedList = key;
-    saveStore(store);
-    log(`Saved steam-block-list.json (${ids.length} users) for cs2-mute-sync.`);
+  // Send the shared block list to cs2-mute-sync on this PC, so it can mute these players in CS2.
+  // If it isn't running, the list is sent the next time a Friends page is opened.
+  const listKey = store => Object.keys(store.users).sort().join(',');
+  function sendBlockList(store, log) {
+    const key = listKey(store);
+    if (!key || store.lastSentList === key) return;
+    GM_xmlhttpRequest({
+      method: 'POST',
+      url: 'http://127.0.0.1:27186/block-list',
+      headers: { 'X-Cs2-Mute-Sync': '1', 'Content-Type': 'text/plain' },
+      data: key,
+      timeout: 10000,
+      onload: res => {
+        if (res.status !== 200) return;
+        const s = loadStore();
+        s.lastSentList = key;
+        saveStore(s);
+        log(`Sent the block list to cs2-mute-sync (${key.split(',').length} users).`);
+      },
+    });
   }
 
   // cs2-mute-sync opens .../friends/#import=<id>,<id>,... with players muted in CS2.
@@ -243,6 +251,7 @@
     for (const id of m[1].split(',')) {
       if (/^\d{17}$/.test(id) && !store.users[id]) { store.users[id] = { name: '', addedAt: now, addedBy: 'cs2-mute-sync' }; added++; }
     }
+    delete store.lastSentList; // cs2-mute-sync doesn't know yet that these are blocked: send the list again after this Sync
     saveStore(store);
     log(`Imported ${added} players muted in CS2.`);
     return true;
@@ -339,5 +348,7 @@
   if (takeImportFromUrl(log)) {
     busy = true;
     sync(log).catch(err => log('Error: ' + err.message)).finally(() => { busy = false; });
+  } else {
+    sendBlockList(loadStore(), log); // in case cs2-mute-sync wasn't running after the last Sync
   }
 })();
